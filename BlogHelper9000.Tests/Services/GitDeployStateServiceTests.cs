@@ -50,9 +50,9 @@ public class GitDeployStateServiceTests
         runner.Invocations.Should().HaveCount(4);
         runner.Invocations[0].Arguments.Should().Equal("rev-parse", "--is-inside-work-tree");
         runner.Invocations[0].WorkingDirectory.Should().Be(BaseDirectory);
-        runner.Invocations[1].Arguments.Should().Equal("status", "--porcelain=v1");
+        runner.Invocations[1].Arguments.Should().Equal("status", "--porcelain=v1", "-z");
         runner.Invocations[2].Arguments.Should().Equal("rev-list", "--count", "@{upstream}..HEAD");
-        runner.Invocations[3].Arguments.Should().Equal("diff", "--name-only", "@{upstream}..HEAD");
+        runner.Invocations[3].Arguments.Should().Equal("diff", "--name-only", "-z", "@{upstream}..HEAD");
         runner.Invocations.Should().OnlyContain(i => i.FileName == "git");
     }
 
@@ -62,9 +62,9 @@ public class GitDeployStateServiceTests
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
         runner.EnqueueSuccess(
-            " M _posts/2026/2026-07-21-x.md\n" +
-            "?? _drafts/y.md\n" +
-            " M README.md\n");
+            " M _posts/2026/2026-07-21-x.md\0" +
+            "?? _drafts/y.md\0" +
+            " M README.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
@@ -76,11 +76,11 @@ public class GitDeployStateServiceTests
     }
 
     [Fact]
-    public void GetDeployState_Should_Use_NewPath_For_Rename_Lines()
+    public void GetDeployState_Should_Use_NewPath_For_Renames()
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("R  old.md -> _drafts/new.md\n");
+        runner.EnqueueSuccess("R  _drafts/new.md\0old.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
@@ -90,22 +90,26 @@ public class GitDeployStateServiceTests
         state.UncommittedFiles.Should().Equal("_drafts/new.md");
     }
 
-    [Fact]
-    public void GetDeployState_Should_Use_LastArrow_When_OldPath_Itself_Contains_An_Arrow()
+    [Theory]
+    [InlineData("R ")]
+    [InlineData(" R")]
+    [InlineData("C ")]
+    [InlineData(" C")]
+    public void GetDeployState_Should_Preserve_Arrows_And_Skip_The_Source_Of_A_Rename_Or_Copy(string status)
     {
-        // A rename/copy line's OLD path can legitimately contain a literal " -> " (e.g. it was
-        // itself renamed from something with that text). Only the segment after the LAST
-        // " -> " is guaranteed to be the real new path.
+        // The source can itself look like a status entry. Only the destination and
+        // the following unrelated entry should be reported.
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("R  a -> b.md -> _drafts/new.md\n");
+        runner.EnqueueSuccess($"{status} _drafts/new -> name.md\0?? _posts/old -> name.md\0 M README.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
 
         var state = sut.GetDeployState();
 
-        state.UncommittedFiles.Should().Equal("_drafts/new.md");
+        state.UncommittedFiles.Should().Equal("_drafts/new -> name.md", "README.md");
+        state.PendingPostFiles.Should().Equal("_drafts/new -> name.md");
     }
 
     [Fact]
@@ -115,7 +119,7 @@ public class GitDeployStateServiceTests
         // " -> " must be reported whole, not mistaken for rename syntax.
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/weird -> file.md\n");
+        runner.EnqueueSuccess("?? _drafts/weird -> file.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
@@ -126,19 +130,20 @@ public class GitDeployStateServiceTests
     }
 
     [Fact]
-    public void GetDeployState_Should_Strip_Quotes_Git_Adds_For_Special_Characters()
+    public void GetDeployState_Should_Preserve_Literal_Paths_In_Status_And_Diff()
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? \"_drafts/qu\\\"ote.md\"\n");
-        runner.EnqueueSuccess("0\n");
-        runner.EnqueueSuccess(string.Empty);
+        runner.EnqueueSuccess("?? _drafts/café.md\0 M \"quoted\"\0");
+        runner.EnqueueSuccess("1\n");
+        runner.EnqueueSuccess("_drafts/café.md\0_posts/first\nsecond.md\0 README.md \0");
         var sut = CreateSut(runner);
 
         var state = sut.GetDeployState();
 
-        state.UncommittedFiles.Should().ContainSingle()
-            .Which.Should().Be("_drafts/qu\\\"ote.md");
+        state.UncommittedFiles.Should().Equal("_drafts/café.md", "\"quoted\"");
+        state.UnpushedFiles.Should().Equal("_drafts/café.md", "_posts/first\nsecond.md", " README.md ");
+        state.PendingPostFiles.Should().Equal("_drafts/café.md", "_posts/first\nsecond.md");
     }
 
     [Fact]
@@ -146,7 +151,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.Enqueue(new ProcessResult(128, string.Empty, "fatal: no upstream configured for branch 'main'\n", false));
         var sut = CreateSut(runner);
 
@@ -264,7 +269,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.EnqueueSuccess("1\n");
         runner.Enqueue(new ProcessResult(128, string.Empty, "fatal: bad revision\n", false));
         var sut = CreateSut(runner);
@@ -282,7 +287,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.Enqueue(new ProcessResult(128, string.Empty, "fatal: no upstream configured\n", false));
         var sut = CreateSut(runner);
 
@@ -315,9 +320,9 @@ public class GitDeployStateServiceTests
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
         runner.EnqueueSuccess(
-            " M _posts/2026/2026-07-21-x.md\n" +
-            "?? _drafts/y.md\n" +
-            " M README.md\n");
+            " M _posts/2026/2026-07-21-x.md\0" +
+            "?? _drafts/y.md\0" +
+            " M README.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
@@ -341,7 +346,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? assets/images/2026/hero.png\n");
+        runner.EnqueueSuccess("?? assets/images/2026/hero.png\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         var sut = CreateSut(runner);
@@ -357,7 +362,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess(" M _posts/2026/2026-07-21-x.md\n?? _drafts/y.md\n M README.md\n");
+        runner.EnqueueSuccess(" M _posts/2026/2026-07-21-x.md\0?? _drafts/y.md\0 M README.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess(); // add
@@ -388,7 +393,7 @@ public class GitDeployStateServiceTests
         runner.EnqueueSuccess("true\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess("2\n");
-        runner.EnqueueSuccess("README.md\n");
+        runner.EnqueueSuccess("README.md\0");
         runner.EnqueueSuccess(); // push
         var sut = CreateSut(runner);
 
@@ -409,7 +414,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess(); // add
@@ -429,7 +434,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueFailure("fatal: pathspec did not match any files\n"); // add
@@ -456,7 +461,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess("?? _drafts/y.md\n");
+        runner.EnqueueSuccess("?? _drafts/y.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess(); // add
@@ -481,9 +486,8 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        // git wraps this untracked path in quotes because it contains a literal quote char,
-        // escaping the embedded quote as \" the way git's quote-path does.
-        runner.EnqueueSuccess("?? \"_drafts/we\\\"ird.md\"\n");
+        const string expectedPath = "_drafts/café -> \"new\".md";
+        runner.EnqueueSuccess($"R  {expectedPath}\0_drafts/old.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess(); // add
@@ -494,7 +498,6 @@ public class GitDeployStateServiceTests
         var result = sut.Deploy(dryRun: false);
 
         result.Outcome.Should().Be(DeployOutcome.Deployed);
-        var expectedPath = "_drafts/we\\\"ird.md";
         result.StagedFiles.Should().Equal(expectedPath);
 
         var addInvocation = runner.Invocations.Single(i => i.Arguments.Count > 0 && i.Arguments[0] == "add");
@@ -511,7 +514,7 @@ public class GitDeployStateServiceTests
     {
         var runner = new RecordingProcessRunner();
         runner.EnqueueSuccess("true\n");
-        runner.EnqueueSuccess(" M _posts/2026/2026-07-21-x.md\n?? _drafts/y.md\n M README.md\n");
+        runner.EnqueueSuccess(" M _posts/2026/2026-07-21-x.md\0?? _drafts/y.md\0 M README.md\0");
         runner.EnqueueSuccess("0\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess(); // add
@@ -543,7 +546,7 @@ public class GitDeployStateServiceTests
         runner.EnqueueSuccess("true\n");
         runner.EnqueueSuccess(string.Empty);
         runner.EnqueueSuccess("2\n");
-        runner.EnqueueSuccess("README.md\n");
+        runner.EnqueueSuccess("README.md\0");
         runner.EnqueueSuccess(); // push
         var sut = CreateSut(runner);
 

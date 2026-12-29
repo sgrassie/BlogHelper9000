@@ -19,6 +19,7 @@ public sealed class SystemProcessRunner : IProcessRunner
                 FileName = fileName,
                 WorkingDirectory = workingDirectory,
                 RedirectStandardOutput = true,
+                StandardOutputEncoding = Encoding.UTF8,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -33,49 +34,23 @@ public sealed class SystemProcessRunner : IProcessRunner
             process.StartInfo.ArgumentList.Add(argument);
         }
 
-        var standardOutput = new StringBuilder();
-        var standardError = new StringBuilder();
-
-        process.OutputDataReceived += (_, e) =>
-        {
-            if (e.Data is not null) standardOutput.AppendLine(e.Data);
-        };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is not null) standardError.AppendLine(e.Data);
-        };
-
         process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
 
-        if (!process.WaitForExit(timeoutMs))
-        {
+        // Drain both pipes concurrently. Line-based readers would rewrite embedded
+        // CR/LF characters and append a newline after git's final NUL.
+        var standardOutput = process.StandardOutput.ReadToEndAsync();
+        var standardError = process.StandardError.ReadToEndAsync();
+
+        var timedOut = !process.WaitForExit(timeoutMs);
+        if (timedOut)
             TryKill(process);
 
-            // Kill() races the async OutputDataReceived/ErrorDataReceived handlers, which can
-            // still be appending to the (non-thread-safe) StringBuilders below. The timed
-            // WaitForExit(ms) overload previously used here gives no guarantee those handlers
-            // have finished; only the parameterless WaitForExit() blocks until the redirected
-            // streams have fully drained. Wrapped in try/catch since Kill() is best-effort and
-            // may have failed if the process had already exited.
-            try
-            {
-                process.WaitForExit();
-            }
-            catch
-            {
-                // Best effort — nothing useful to do if the wait itself fails here.
-            }
-
-            return new ProcessResult(-1, standardOutput.ToString(), standardError.ToString(), TimedOut: true);
-        }
-
-        // Recommended pattern per Process docs: call the parameterless overload after a
-        // successful timed WaitForExit to guarantee redirected output has been fully read.
-        process.WaitForExit();
-
-        return new ProcessResult(process.ExitCode, standardOutput.ToString(), standardError.ToString(), TimedOut: false);
+        // Wait for both reads to finish, including any output buffered before a timeout.
+        return new ProcessResult(
+            timedOut ? -1 : process.ExitCode,
+            standardOutput.GetAwaiter().GetResult(),
+            standardError.GetAwaiter().GetResult(),
+            timedOut);
     }
 
     private static void TryKill(Process process)

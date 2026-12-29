@@ -106,7 +106,7 @@ public sealed class GitDeployStateService : IDeployStateService
             return (new DeployState(false, false, [], 0, [], []), null);
         }
 
-        var status = RunGit(["status", "--porcelain=v1"]);
+        var status = RunGit(["status", "--porcelain=v1", "-z"]);
         if (status.ExitCode != 0 || status.TimedOut)
         {
             _logger.LogWarning("git status failed in {Directory}: {Error}", _baseDirectory, status.StandardError);
@@ -126,7 +126,7 @@ public sealed class GitDeployStateService : IDeployStateService
         {
             unpushedCommits = int.TryParse(revList.StandardOutput.Trim(), out var count) ? count : 0;
 
-            var diff = RunGit(["diff", "--name-only", "@{upstream}..HEAD"]);
+            var diff = RunGit(["diff", "--name-only", "-z", "@{upstream}..HEAD"]);
             if (diff.ExitCode != 0 || diff.TimedOut)
             {
                 _logger.LogWarning("git diff failed in {Directory}: {Error}", _baseDirectory, diff.StandardError);
@@ -134,7 +134,7 @@ public sealed class GitDeployStateService : IDeployStateService
             }
             else
             {
-                unpushedFiles = ParseNameOnlyLines(diff.StandardOutput);
+                unpushedFiles = diff.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries);
             }
         }
 
@@ -177,60 +177,26 @@ public sealed class GitDeployStateService : IDeployStateService
     }
 
     /// <summary>
-    /// Parses `git status --porcelain=v1` output. Each line is <c>XY PATH</c> (path starts
-    /// at column 4). Only rename/copy lines — identified by an <c>R</c> or <c>C</c> in either
-    /// status column, per the porcelain v1 format, never by sniffing the path text — are
-    /// <c>OLDPATH -&gt; NEWPATH</c>; for those we split on the LAST " -&gt; " (an old path can
-    /// itself legitimately contain a literal " -&gt; ", e.g. from a previous rename, so the
-    /// final occurrence is the only one guaranteed to precede the real new path) and take the
-    /// new path. Non-rename lines are never split on " -&gt; ", even if the filename happens to
-    /// contain that text. Paths git wraps in double quotes (for special characters) are
-    /// unwrapped — this strips only the surrounding quote characters; any C-style backslash
-    /// escapes git introduced inside the quoted text (e.g. `\"`, `\\`) are left intact as-is.
+    /// Each <c>git status --porcelain=v1 -z</c> entry starts with a NUL-terminated <c>XY PATH</c>.
+    /// Renames and copies give the destination first, then the source in a separate
+    /// field without a status prefix. Only the destination is relevant for deployment.
     /// </summary>
     private static IReadOnlyList<string> ParsePorcelainStatus(string output)
     {
         var results = new List<string>();
+        var fields = output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
 
-        foreach (var rawLine in output.Split('\n'))
+        for (var i = 0; i < fields.Length; i++)
         {
-            var line = rawLine.TrimEnd('\r');
-            if (line.Length < 4) continue;
+            var entry = fields[i];
+            if (entry.Length < 4) continue;
 
-            var isRenameOrCopy = line[0] is 'R' or 'C' || line[1] is 'R' or 'C';
-            var pathPart = line[3..];
+            results.Add(entry[3..]);
 
-            string path;
-            if (isRenameOrCopy)
-            {
-                var arrowIndex = pathPart.LastIndexOf(" -> ", StringComparison.Ordinal);
-                path = arrowIndex >= 0 ? pathPart[(arrowIndex + 4)..] : pathPart;
-            }
-            else
-            {
-                path = pathPart;
-            }
-
-            path = StripQuotes(path);
-
-            if (path.Length > 0) results.Add(path);
+            if (entry[0] is 'R' or 'C' || entry[1] is 'R' or 'C')
+                i++; // Skip the source path, even if it looks like a status entry.
         }
 
         return results;
     }
-
-    private static IReadOnlyList<string> ParseNameOnlyLines(string output) =>
-        output.Split('\n')
-            .Select(line => StripQuotes(line.TrimEnd('\r').Trim()))
-            .Where(line => line.Length > 0)
-            .ToList();
-
-    /// <summary>
-    /// Strips the surrounding double quotes git adds around a porcelain path when it contains
-    /// special characters. Only the outer quote characters are removed — any C-style escapes
-    /// git introduced inside (e.g. `\"` for an embedded quote, `\\` for a literal backslash)
-    /// are left exactly as git printed them, unescaped.
-    /// </summary>
-    private static string StripQuotes(string value) =>
-        value.Length >= 2 && value[0] == '"' && value[^1] == '"' ? value[1..^1] : value;
 }
